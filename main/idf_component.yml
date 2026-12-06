@@ -1,0 +1,4 @@
+## ESP-IDF v6 no longer bundles the MQTT client; it comes from the component registry.
+dependencies:
+  idf: ">=6.0"
+  espressif/mqtt: "^1.1.0"

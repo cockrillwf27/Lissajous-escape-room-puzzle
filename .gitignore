@@ -1,0 +1,13 @@
+build/
+managed_components/
+sdkconfig.old
+*.bak
+# AWS IoT credentials: never commit the private key
+main/certs/device.private.key
+main/certs/device.cert.pem
+*.private.key
+*-private.pem.key
+main/certs/device.public.key
+# course handout and superseded lab files
+Assignment.pdf
+_old/
