@@ -9,7 +9,9 @@
  *   subscribe ee419_lab/<id>/cmd            {"cmd":"reset"|"enable"|"disable"|"solve"}
  *                                           {"cmd":"set","key":"wobble","value":false}
  *                                           {"cmd":"get_settings"}, {"cmd":"reset_settings"}
- *   publish   ee419_lab/<id>/settings       {"leds":true,"wobble":true,...}  on connect and on change
+ *   The feature switches ride on the status topic as "settings":{"leds":true,...}, on connect,
+ *   after a set / reset_settings and on get_settings. The course IoT policy only allows the four
+ *   lab topics; publishing anywhere else makes AWS IoT drop the connection.
  *   last will ee419_lab/unregister          {"deviceId":..}
  */
 #include "mqtt_app.h"
@@ -49,7 +51,6 @@ extern const uint8_t server_cert_pem_start[] asm("_binary_AmazonRootCA1_pem_star
 
 #define TOPIC_CMD      TOPIC_ROOT "/" DEVICE_ID "/cmd"
 #define TOPIC_STATUS   TOPIC_ROOT "/" DEVICE_ID "/status"
-#define TOPIC_SETTINGS TOPIC_ROOT "/" DEVICE_ID "/settings"
 #define TOPIC_REGISTER TOPIC_ROOT "/register"
 #define TOPIC_UNREG    TOPIC_ROOT "/unregister"
 
@@ -103,11 +104,22 @@ static bool json_get_bool(const char *js, int len, const char *key, bool *out)
     return false;
 }
 
+/* Current status plus "settings":{...}, on the status topic (the only one the policy allows). */
 static void publish_settings(void)
 {
-    char body[200];
-    settings_to_json(body, sizeof(body));
-    esp_mqtt_client_publish(s_client, TOPIC_SETTINGS, body, 0, 1, 0);
+    char sw[160];
+    char body[sizeof(s_status) + sizeof(sw) + 16];
+    settings_to_json(sw, sizeof(sw));
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    size_t n = strlen(s_status);
+    if (n > 1 && s_status[n - 1] == '}') {
+        snprintf(body, sizeof(body), "%.*s,\"settings\":%s}", (int)(n - 1), s_status, sw);
+    } else {
+        snprintf(body, sizeof(body), "{\"deviceId\":\"%s\",\"puzzle\":\"%s\",\"settings\":%s}",
+                 DEVICE_ID, PUZZLE_NAME, sw);
+    }
+    xSemaphoreGive(s_lock);
+    esp_mqtt_client_publish(s_client, TOPIC_STATUS, body, 0, 1, 0);
 }
 
 static void handle_cmd(const char *data, int len)
@@ -180,8 +192,7 @@ static void mqtt_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         esp_mqtt_client_subscribe(s_client, TOPIC_CMD, 1);
         esp_mqtt_client_publish(s_client, TOPIC_REGISTER,
                                 "{\"deviceId\":\"" DEVICE_ID "\",\"puzzle\":\"" PUZZLE_NAME "\"}", 0, 1, 0);
-        publish_cached_status();
-        publish_settings();
+        publish_settings();   /* status + switches in one message */
         break;
     case MQTT_EVENT_DATA:
         if (e->topic_len == (int)strlen(TOPIC_CMD) &&
