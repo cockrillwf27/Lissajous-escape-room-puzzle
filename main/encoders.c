@@ -29,12 +29,19 @@ static const char *TAG = "encoders";
 #define SEESAW_GPIO_BULK        0x04
 #define SEESAW_GPIO_BULK_SET    0x05
 #define SEESAW_GPIO_PULLENSET   0x0B
+#define SEESAW_NEOPIXEL_BASE    0x0E
+#define SEESAW_NEOPIXEL_PIN     0x01
+#define SEESAW_NEOPIXEL_SPEED   0x02
+#define SEESAW_NEOPIXEL_BUF_LEN 0x03
+#define SEESAW_NEOPIXEL_BUF     0x04
+#define SEESAW_NEOPIXEL_SHOW    0x05
+#define ENCODER_PIXEL_PIN       6     /* the breakout's NeoPixel is on Seesaw pin 6 */
 #define SEESAW_ENCODER_BASE     0x11
 #define SEESAW_ENCODER_DELTA    0x40
 #define SEESAW_BUTTON_PIN       24
 #define SEESAW_READ_DELAY_US    500   /* gap between register write and data read */
 
-#define DETENT_COUNTS    4            /* delta counts per index step */
+#define DETENT_COUNTS    2            /* delta counts per index step (2 clicks) */
 #define MAX_VALID_DELTA  64           /* larger values are treated as a bad read */
 
 typedef struct {
@@ -45,11 +52,12 @@ typedef struct {
     int index;
     int count;
     bool faulted;
+    uint32_t led;          /* last colour sent, 0xRRGGBB (0xFFFFFFFF = unknown) */
 } encoder_t;
 
 static encoder_t enc[ENC_COUNT] = {
-    [ENC_RATIO] = {.name = "ratio", .addr = 0x36, .count = 1},
-    [ENC_PHASE] = {.name = "phase", .addr = 0x37, .count = 1},
+    [ENC_RATIO] = {.name = "ratio", .addr = 0x36, .count = 1, .led = 0xFFFFFFFF},
+    [ENC_PHASE] = {.name = "phase", .addr = 0x37, .count = 1, .led = 0xFFFFFFFF},
 };
 
 static i2c_master_bus_handle_t i2c_bus;
@@ -69,6 +77,13 @@ static esp_err_t seesaw_write32(encoder_t *e, uint8_t base, uint8_t reg, uint32_
 {
     const uint8_t buf[6] = {base, reg, (uint8_t)(v >> 24), (uint8_t)(v >> 16), (uint8_t)(v >> 8), (uint8_t)v};
     return i2c_master_transmit(e->dev, buf, sizeof(buf), I2C_TIMEOUT_MS);
+}
+
+static esp_err_t seesaw_write(encoder_t *e, const uint8_t *buf, size_t len)
+{
+    esp_err_t err = i2c_master_transmit(e->dev, buf, len, I2C_TIMEOUT_MS);
+    esp_rom_delay_us(100);   /* give the Seesaw time to act before the next command */
+    return err;
 }
 
 static void note_result(encoder_t *e, esp_err_t err)
@@ -110,6 +125,14 @@ static void add_device(encoder_t *e)
     seesaw_write32(e, SEESAW_GPIO_BASE, SEESAW_GPIO_DIRCLR_BULK, mask);
     seesaw_write32(e, SEESAW_GPIO_BASE, SEESAW_GPIO_PULLENSET, mask);
     seesaw_write32(e, SEESAW_GPIO_BASE, SEESAW_GPIO_BULK_SET, mask);
+
+    /* NeoPixel: 800 kHz, one pixel (3 bytes GRB), on pin 6 */
+    const uint8_t speed[] = {SEESAW_NEOPIXEL_BASE, SEESAW_NEOPIXEL_SPEED, 1};
+    const uint8_t length[] = {SEESAW_NEOPIXEL_BASE, SEESAW_NEOPIXEL_BUF_LEN, 0, 3};
+    const uint8_t pin[] = {SEESAW_NEOPIXEL_BASE, SEESAW_NEOPIXEL_PIN, ENCODER_PIXEL_PIN};
+    seesaw_write(e, speed, sizeof(speed));
+    seesaw_write(e, length, sizeof(length));
+    seesaw_write(e, pin, sizeof(pin));
 
     (void)read_delta(e);   /* discard counts from power-up */
 }
@@ -156,12 +179,8 @@ bool encoders_poll(bool *moved)
         if (steps == 0) continue;
         e->accum -= steps * DETENT_COUNTS;
 
-        int target = e->index + (int)steps;
-        if (target < 0) target = 0;
-        if (target > e->count - 1) target = e->count - 1;
-        if (target == 0 || target == e->count - 1) {
-            e->accum = 0;   /* at an end stop: don't store extra turns */
-        }
+        /* wrap around at both ends */
+        const int target = (int)(((e->index + steps) % e->count + e->count) % e->count);
         if (target != e->index) {
             e->index = target;
             changed = true;
@@ -198,4 +217,28 @@ bool encoder_button_pressed(enc_id_t id)
     if (seesaw_read(e, SEESAW_GPIO_BASE, SEESAW_GPIO_BULK, b, sizeof(b)) != ESP_OK) return false;
     uint32_t v = ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) | ((uint32_t)b[2] << 8) | b[3];
     return (v & (1UL << SEESAW_BUTTON_PIN)) == 0;
+}
+
+void encoder_set_led(enc_id_t id, uint8_t r, uint8_t g, uint8_t b)
+{
+    encoder_t *e = &enc[id];
+    const uint32_t rgb = ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
+    if (rgb == e->led) return;   /* unchanged: no I2C traffic */
+
+    const uint8_t buf[] = {SEESAW_NEOPIXEL_BASE, SEESAW_NEOPIXEL_BUF, 0, 0, g, r, b};   /* offset 0, GRB */
+    const uint8_t show[] = {SEESAW_NEOPIXEL_BASE, SEESAW_NEOPIXEL_SHOW};
+    if (seesaw_write(e, buf, sizeof(buf)) == ESP_OK && seesaw_write(e, show, sizeof(show)) == ESP_OK) {
+        e->led = rgb;
+    }
+}
+
+void encoders_set_leds(uint8_t r, uint8_t g, uint8_t b)
+{
+    encoder_set_led(ENC_RATIO, r, g, b);
+    encoder_set_led(ENC_PHASE, r, g, b);
+}
+
+i2c_master_bus_handle_t encoders_i2c_bus(void)
+{
+    return i2c_bus;
 }

@@ -1,6 +1,6 @@
 set(srcs
     "main.c" "game.c" "display.c" "gfx.c" "font5x7.c" "encoders.c"
-    "wifi_portal.c" "nvs_store.c" "mqtt_app.c")
+    "wifi_portal.c" "nvs_store.c" "mqtt_app.c" "settings.c")
 
 # AWS IoT certificates live in main/certs/ and are not committed to git.
 # Without all three files the project still builds; MQTT is simply disabled.

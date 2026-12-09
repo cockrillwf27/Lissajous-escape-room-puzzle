@@ -3,15 +3,25 @@
  * The player turns two knobs to change the frequency ratio and phase of an X-Y
  * (Lissajous) display. The lock opens at TARGET_RATIO / TARGET_PHASE.
  *
- *   TITLE  --any knob turn (when not locked)-->  PLAY  --target reached-->  SOLVED
- *     ^                                                                       |
- *     +------------------------ after SOLVED_SCREEN_MS ----------------------+
+ *   TITLE  --any knob turn or press (when not locked)-->  PLAY  --target reached-->  SOLVED
+ *     ^                                                                                  |
+ *     +------------------------------ after SOLVED_SCREEN_MS ---------------------------+
+ *
+ * While playing:
+ *  - the trace wobbles like a slightly mistuned scope signal; the closer the knobs are
+ *    to the target, the steadier it gets, and it locks still when solved
+ *  - the knob NeoPixels go from red through amber to green as the match improves
+ *  - a timer runs; each hint (press either knob) adds HINT_PENALTY_MS
+ *  - the best time is kept in flash and shown on the title screen
+ * Each of these can be switched off over MQTT (see settings.h).
  */
 #include "game.h"
 #include "app_config.h"
 #include "encoders.h"
 #include "gfx.h"
 #include "mqtt_app.h"
+#include "nvs_store.h"
+#include "settings.h"
 #include "wifi_portal.h"
 
 #include <math.h>
@@ -46,6 +56,18 @@ static const char *const phase_screen[] = {"0", "~/4", "~/2", "3~/4", "~"};     
 static const char *const phase_json[]   = {"0", "pi/4", "pi/2", "3pi/4", "pi"};
 #define NUM_PHASES ((int)(sizeof(phases) / sizeof(phases[0])))
 
+/* Progressive hints: two lines each, at most 30 characters a line. */
+static const char *const hints[][2] = {
+    {"HINT 1: FIND THE SIMPLEST",   "SHAPE A SCOPE CAN DRAW."},
+    {"HINT 2: SAME FREQUENCY ON",   "BOTH AXES MAKES ONE LOOP."},
+    {"HINT 3: IN PHASE, THAT LOOP", "FLATTENS INTO A LINE."},
+};
+#define NUM_HINTS ((int)(sizeof(hints) / sizeof(hints[0])))
+
+#define LED_LEVEL 70            /* NeoPixel brightness, 0..255 */
+#define NVS_NS    "game"
+#define NVS_BEST  "best_ms"
+
 /* ---------- state ---------- */
 typedef enum { ST_TITLE, ST_PLAY } game_state_t;
 
@@ -53,18 +75,93 @@ static game_state_t s_state;
 static bool s_locked;                 /* title screen waits for an MQTT "enable" */
 static QueueHandle_t s_cmd_q;
 
+static uint32_t s_round_start;        /* ms; 0 = round not timed (operator solve) */
+static int s_hints_used;
+static int s_hint_shown = -1;         /* index of the hint on screen, -1 = none */
+static uint32_t s_hint_until;
+static uint32_t s_best_ms;            /* 0 = no best time yet */
+static bool s_input_prev;             /* a knob button was held at the last poll */
+
+static bool s_glow_valid;             /* afterglow: the previous frame's trace */
+static float s_glow_phase;
+
 static uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
 
 static void wait_ms(uint32_t ms) { vTaskDelay(pdMS_TO_TICKS(ms) ? pdMS_TO_TICKS(ms) : 1); }
+
+static void format_time(char *buf, size_t len, uint32_t ms)
+{
+    const uint32_t s = ms / 1000;
+    snprintf(buf, len, "%u:%02u", (unsigned)(s / 60), (unsigned)(s % 60));
+}
+
+/* Steps from index to target the short way round (the knobs wrap), 0..1. */
+static float ring_distance(int index, int target, int count)
+{
+    int d = index > target ? index - target : target - index;
+    if (count - d < d) d = count - d;
+    return (float)d / (float)(count / 2);
+}
+
+/* 0 (far) .. 1 (on target), from how many steps each knob is away. */
+static float match_level(void)
+{
+    const float dr = ring_distance(encoder_index(ENC_RATIO), TARGET_RATIO_INDEX, NUM_RATIOS);
+    const float dp = ring_distance(encoder_index(ENC_PHASE), TARGET_PHASE_INDEX, NUM_PHASES);
+    return 1.0f - 0.5f * (dr + dp);
+}
+
+static uint32_t elapsed_ms(void)
+{
+    if (!s_round_start) return 0;
+    return now_ms() - s_round_start + (uint32_t)s_hints_used * HINT_PENALTY_MS;
+}
+
+/* ====================================================================== */
+/*  Knob lights                                                           */
+/* ====================================================================== */
+
+static void leds_set(uint8_t r, uint8_t g, uint8_t b)
+{
+    if (!g_settings.leds) r = g = b = 0;
+    encoders_set_leds(r, g, b);
+}
+
+static uint8_t scale8(float v) { return (uint8_t)lroundf(fminf(1.0f, fmaxf(0.0f, v)) * LED_LEVEL); }
+
+/* red (m = 0) -> amber (0.5) -> green (1) */
+static void leds_match(float m)
+{
+    float r, g;
+    if (m < 0.5f) { r = 1.0f; g = 0.55f * (m / 0.5f); }
+    else          { r = 1.0f - (m - 0.5f) / 0.5f; g = 0.55f + 0.45f * (m - 0.5f) / 0.5f; }
+    leds_set(scale8(r), scale8(g), 0);
+}
+
+static void leds_title(uint32_t t)
+{
+    if (s_locked) {
+        leds_set(scale8(1.0f), scale8(0.45f), 0);                 /* steady amber */
+    } else {
+        const float breath = 0.2f + 0.8f * (0.5f + 0.5f * sinf(2.0f * (float)M_PI * t / 3000.0f));
+        leds_set(0, scale8(breath), scale8(breath * 0.15f));      /* breathing green */
+    }
+}
 
 /* ====================================================================== */
 /*  Drawing helpers                                                       */
 /* ====================================================================== */
 
+#define CURVE_AMP 148                       /* px */
+#define CURVE_X   (GFX_W / 2 - CURVE_AMP - 4)   /* animated region around the trace */
+#define CURVE_Y   (GFX_H / 2 - CURVE_AMP - 4)
+#define CURVE_W   (2 * CURVE_AMP + 8)
+#define CURVE_H   (2 * CURVE_AMP + 8)
+
 static void draw_lissajous(const ratio_t *r, float phase, uint8_t color)
 {
     const int cx = GFX_W / 2, cy = GFX_H / 2;
-    const float amp = (float)(GFX_H / 2 - 12);
+    const float amp = (float)CURVE_AMP;
     const float sx = r->mirror ? 1.0f : -1.0f;
     int px = 0, py = 0;
     for (int i = 0; i <= 1500; i++) {
@@ -137,10 +234,24 @@ static int net_signature(void)
     return (int)wifi_portal_state() * 4 + (mqtt_app_is_connected() ? 2 : 0) + (mqtt_app_available() ? 1 : 0);
 }
 
-static void publish(const char *state)
+static void publish_extra(const char *state, const char *extra)
 {
     const ratio_t *r = &ratios[encoder_index(ENC_RATIO)];
-    mqtt_app_publish_status(state, r->a, r->b, phase_json[encoder_index(ENC_PHASE)]);
+    mqtt_app_publish_status(state, r->a, r->b, phase_json[encoder_index(ENC_PHASE)], extra);
+}
+
+static void publish(const char *state)
+{
+    publish_extra(state, NULL);
+}
+
+/* Either knob's push button. Returns true once per press (not while held). */
+static bool input_pressed(void)
+{
+    const bool down = encoder_button_pressed(ENC_RATIO) || encoder_button_pressed(ENC_PHASE);
+    const bool edge = down && !s_input_prev;
+    s_input_prev = down;
+    return edge;
 }
 
 /* ====================================================================== */
@@ -179,7 +290,7 @@ static void title_draw_footer(void)
         gfx_text_centered(FOOTER_Y + 18, "THEN OPEN 192.168.4.1", 2, C_AMBER);
         return;
     }
-    gfx_text(8, FOOTER_Y + 16, "EE-419 * ESP32-S3", 2, C_GREEN_DIM);
+    gfx_text(8, FOOTER_Y + 16, "EE-419 * VMI '27 ", 2, C_GREEN_DIM);
     draw_net_status(GFX_W - 8, FOOTER_Y + 16, 2);
 }
 
@@ -207,11 +318,22 @@ static void title_draw_strip(float t)
             px = x; py = y;
         }
     }
+
+    /* best time, like a scope's measurement readout */
+    if (s_best_ms && g_settings.timer) {
+        char buf[20], t_str[8];
+        format_time(t_str, sizeof(t_str), s_best_ms);
+        snprintf(buf, sizeof(buf), "BEST %s", t_str);
+        const int w = gfx_text_width(buf, 2);
+        gfx_fill_rect(GFX_W - w - 16, STRIP_Y + 4, w + 12, 22, C_BLACK);
+        gfx_text(GFX_W - w - 10, STRIP_Y + 8, buf, 2, C_AMBER);
+    }
 }
 
 static void title_enter(void)
 {
     s_state = ST_TITLE;
+    s_round_start = 0;
     encoder_set_index(ENC_RATIO, START_RATIO_INDEX);   /* status shows the puzzle's start values */
     encoder_set_index(ENC_PHASE, START_PHASE_INDEX);
     gfx_clear(C_BLACK);
@@ -249,6 +371,7 @@ static void title_frame(void)
         title_draw_footer();
         gfx_flush_rect(0, FOOTER_Y - 4, GFX_W, GFX_H - FOOTER_Y + 4);
     }
+    leds_title(t);
     wait_ms(10);
 }
 
@@ -256,6 +379,75 @@ static void title_frame(void)
 /*  Puzzle screen                                                         */
 /* ====================================================================== */
 
+#define STATS_X 394
+#define STATS_Y 26
+#define STATS_W (GFX_W - STATS_X)
+#define STATS_H 168
+#define BANNER_X 4
+#define BANNER_Y 262
+#define BANNER_W 386
+#define BANNER_H 52
+
+/* Phase wobble (rad) at time t: like a slightly mistuned signal. It shrinks as the
+ * match improves and is zero on target, so the trace "locks" when solved. */
+static float wobble(uint32_t t)
+{
+    if (!g_settings.wobble) return 0.0f;
+    const float d = 0.45f * (1.0f - match_level());
+    const float s = t / 1000.0f;
+    return d * (sinf(2.0f * (float)M_PI * 0.35f * s) + 0.5f * sinf(2.0f * (float)M_PI * 0.9f * s + 1.0f));
+}
+
+static void play_draw_stats(void)
+{
+    char buf[12];
+    gfx_fill_rect(STATS_X, STATS_Y, STATS_W, STATS_H, C_BLACK);
+    if (g_settings.hints) {
+        gfx_text(STATS_X + 4, STATS_Y + 60, "HINTS", 2, C_GREY);
+        snprintf(buf, sizeof(buf), "%d", s_hints_used);
+        gfx_text(STATS_X + 4, STATS_Y + 80, buf, 3, s_hints_used ? C_AMBER : C_GREEN);
+    }
+    if (!g_settings.timer) return;
+    gfx_text(STATS_X + 4, STATS_Y + 4, "TIME", 2, C_GREY);
+    format_time(buf, sizeof(buf), elapsed_ms());
+    gfx_text(STATS_X + 4, STATS_Y + 24, buf, 3, C_GREEN);
+    gfx_text(STATS_X + 4, STATS_Y + 116, "BEST", 2, C_GREY);
+    if (s_best_ms) format_time(buf, sizeof(buf), s_best_ms);
+    else snprintf(buf, sizeof(buf), "--");
+    gfx_text(STATS_X + 4, STATS_Y + 136, buf, 3, s_best_ms ? C_AMBER : C_GREY);
+}
+
+static void play_draw_hint_label(void)
+{
+    gfx_text(STATS_X + 4, 284, "PRESS A KNOB", 1, C_AMBER);
+    gfx_text(STATS_X + 4, 296, "FOR A HINT", 1, C_AMBER);
+}
+
+static void play_draw_banner(void)
+{
+    if (s_hint_shown < 0) return;
+    gfx_fill_rect(BANNER_X, BANNER_Y, BANNER_W, BANNER_H, C_BLACK);
+    gfx_rect(BANNER_X, BANNER_Y, BANNER_W, BANNER_H, C_AMBER);
+    gfx_text(BANNER_X + 10, BANNER_Y + 10, hints[s_hint_shown][0], 2, C_AMBER);
+    gfx_text(BANNER_X + 10, BANNER_Y + 30, hints[s_hint_shown][1], 2, C_AMBER);
+}
+
+/* The moving parts: trace (with afterglow) and the hint banner. */
+static void play_draw_trace(float phase, uint8_t color, bool glow)
+{
+    const ratio_t *r = &ratios[encoder_index(ENC_RATIO)];
+    gfx_set_clip(CURVE_X, CURVE_Y, CURVE_W, CURVE_H);
+    gfx_fill_rect(CURVE_X, CURVE_Y, CURVE_W, CURVE_H, C_BLACK);
+    gfx_graticule(0, 0, GFX_W, GFX_H, 40);
+    if (glow && s_glow_valid && g_settings.afterglow) draw_lissajous(r, s_glow_phase, C_GREEN_DIM);
+    draw_lissajous(r, phase, color);
+    gfx_clear_clip();
+    s_glow_phase = phase;
+    s_glow_valid = true;
+    play_draw_banner();
+}
+
+/* Whole screen: after a knob step, a hint, or entering the round. */
 static void play_draw(uint8_t trace_color)
 {
     const int ri = encoder_index(ENC_RATIO), pi = encoder_index(ENC_PHASE);
@@ -264,17 +456,39 @@ static void play_draw(uint8_t trace_color)
 
     gfx_clear(C_BLACK);
     gfx_graticule(0, 0, GFX_W, GFX_H, 40);
-    draw_lissajous(r, phases[pi], trace_color);
 
     gfx_text(8, 8, "RATIO", 2, C_GREY);
     snprintf(buf, sizeof(buf), "%d:%d", r->a, r->b);
     gfx_text(8, 28, buf, 3, C_GREEN);
     gfx_text(8, 70, "PHASE", 2, C_GREY);
     gfx_text(8, 90, phase_screen[pi], 3, C_GREEN);
-
     gfx_text(8, GFX_H - 22, "X-Y", 2, C_GREEN_DIM);
+
     draw_net_status(GFX_W - 8, 8, 1);
+    play_draw_stats();
+    if (g_settings.hints) play_draw_hint_label();
+
+    s_glow_valid = false;   /* a new setting starts without a ghost of the old one */
+    play_draw_trace(phases[pi] + wobble(now_ms()), trace_color, false);
     gfx_flush();
+}
+
+/* One animation frame: only the trace region (and banner) are sent. */
+static void play_frame(void)
+{
+    static uint32_t last_second = UINT32_MAX;
+    const uint32_t now = now_ms();
+
+    play_draw_trace(phases[encoder_index(ENC_PHASE)] + wobble(now), C_GREEN, true);
+    gfx_flush_rect(CURVE_X, CURVE_Y, CURVE_W, CURVE_H);
+    if (s_hint_shown >= 0) gfx_flush_rect(BANNER_X, BANNER_Y, BANNER_W, BANNER_H);
+
+    const uint32_t sec = elapsed_ms() / 1000;
+    if (sec != last_second) {
+        last_second = sec;
+        play_draw_stats();
+        gfx_flush_rect(STATS_X, STATS_Y, STATS_W, STATS_H);
+    }
 }
 
 static void play_enter(void)
@@ -283,9 +497,28 @@ static void play_enter(void)
     encoders_discard();                      /* the turn that started the round doesn't count */
     encoder_set_index(ENC_RATIO, START_RATIO_INDEX);
     encoder_set_index(ENC_PHASE, START_PHASE_INDEX);
+    s_round_start = now_ms();
+    s_hints_used = 0;
+    s_hint_shown = -1;
     ESP_LOGI(TAG, "round started");
+    leds_match(match_level());
     play_draw(C_GREEN);
     publish("active");
+}
+
+static void show_hint(void)
+{
+    if (s_hint_shown >= 0) return;            /* one at a time */
+    const int idx = s_hints_used < NUM_HINTS ? s_hints_used : NUM_HINTS - 1;
+    if (s_hints_used < NUM_HINTS) s_hints_used++;   /* repeats of the last hint are free */
+    s_hint_shown = idx;
+    s_hint_until = now_ms() + HINT_SHOW_MS;
+    ESP_LOGI(TAG, "hint %d", idx + 1);
+    play_draw(C_GREEN);
+
+    char extra[24];
+    snprintf(extra, sizeof(extra), "\"hints\":%d", s_hints_used);
+    publish_extra("active", extra);
 }
 
 static bool at_target(void)
@@ -305,14 +538,34 @@ static bool at_target(void)
 static void solved_sequence(void)
 {
     const uint32_t start = now_ms();
-    ESP_LOGI(TAG, "SOLVED");
-    publish("solved");
+    const bool timed = s_round_start != 0;
+    const uint32_t t_ms = elapsed_ms();
+    const bool new_best = timed && g_settings.timer && (s_best_ms == 0 || t_ms < s_best_ms);
+    ESP_LOGI(TAG, "SOLVED%s", timed ? "" : " (operator)");
 
-    /* 1. the matched trace flashes */
+    char extra[64];
+    if (timed) {
+        snprintf(extra, sizeof(extra), "\"timeMs\":%u,\"hints\":%d,\"best\":%s",
+                 (unsigned)t_ms, s_hints_used, new_best ? "true" : "false");
+    } else {
+        snprintf(extra, sizeof(extra), "\"operator\":true");
+    }
+    publish_extra("solved", extra);
+    if (new_best) {
+        s_best_ms = t_ms;
+        nvs_store_set_u32(NVS_NS, NVS_BEST, t_ms);
+    }
+    s_round_start = 0;   /* stop the clock */
+    s_hint_shown = -1;
+
+    /* 1. the trace locks: no wobble, it flashes bright, the knobs flash green */
     for (int i = 0; i < 3; i++) {
+        leds_set(0, LED_LEVEL * 3 > 255 ? 255 : LED_LEVEL * 3, 40);
         play_draw(C_GREEN_HI); wait_ms(150);
+        leds_set(0, 0, 0);
         play_draw(C_GREEN);    wait_ms(100);
     }
+    leds_set(0, scale8(1.0f), scale8(0.2f));
 
     /* 2. padlock screen */
     gfx_clear(C_BLACK);
@@ -320,6 +573,15 @@ static void solved_sequence(void)
     gfx_fill_rect(0, 8, GFX_W, 30, C_BLACK);
     gfx_text_glow((GFX_W - gfx_text_width("SIGNAL MATCHED", 3)) / 2, 12, "SIGNAL MATCHED", 3, C_GREEN);
     draw_padlock(GFX_W / 2, 150, 1.0f, 0, 0, C_AMBER, C_LOCK_BODY);
+
+    /* result line under the padlock */
+    gfx_fill_rect(0, 298, GFX_W, 22, C_BLACK);
+    if (timed && g_settings.timer) {
+        char t_str[8], line[48];
+        format_time(t_str, sizeof(t_str), t_ms);
+        snprintf(line, sizeof(line), "TIME %s * HINTS %d%s", t_str, s_hints_used, new_best ? " * NEW BEST" : "");
+        gfx_text_centered(301, line, 2, new_best ? C_AMBER : C_GREEN_MID);
+    }
     gfx_flush();
     wait_ms(400);
 
@@ -332,10 +594,12 @@ static void solved_sequence(void)
         const float swing = (float)M_PI * fminf(1.0f, ts) * (2.0f - fminf(1.0f, ts));   /* ease-out */
         const bool open = t > 0.45f;
 
+        gfx_set_clip(LOCK_X, LOCK_Y, LOCK_W, LOCK_H);
         gfx_fill_rect(LOCK_X, LOCK_Y, LOCK_W, LOCK_H, C_BLACK);
         gfx_graticule(0, 0, GFX_W, GFX_H, 40);   /* only the lock region is flushed */
         draw_padlock(GFX_W / 2, 150, 1.0f, lift, swing,
                      open ? C_GREEN : C_AMBER, open ? C_GREEN_DIM : C_LOCK_BODY);
+        gfx_clear_clip();
         gfx_flush_rect(LOCK_X, LOCK_Y, LOCK_W, LOCK_H);
         if (ts >= 1.0f) break;
         wait_ms(5);
@@ -351,7 +615,7 @@ static void solved_sequence(void)
         wait_ms(on ? 450 : 200);
     }
 
-    s_locked = PUZZLE_REQUIRE_ENABLE;
+    s_locked = g_settings.require_enable;
     encoders_discard();
     title_enter();
 }
@@ -364,7 +628,7 @@ static void handle_cmd(puzzle_cmd_t c)
 {
     switch (c) {
     case PUZZLE_CMD_RESET:
-        s_locked = PUZZLE_REQUIRE_ENABLE;
+        s_locked = g_settings.require_enable;
         title_enter();
         break;
     case PUZZLE_CMD_ENABLE:
@@ -380,7 +644,18 @@ static void handle_cmd(puzzle_cmd_t c)
             encoder_set_index(ENC_RATIO, TARGET_RATIO_INDEX);
             encoder_set_index(ENC_PHASE, TARGET_PHASE_INDEX);
         }
+        s_round_start = 0;   /* operator override: not a timed solve */
         solved_sequence();
+        break;
+    case PUZZLE_CMD_SETTINGS:
+        if (!g_settings.hints) s_hint_shown = -1;
+        if (s_state == ST_TITLE) {
+            s_locked = g_settings.require_enable;
+            title_enter();
+        } else {
+            leds_match(match_level());
+            play_draw(C_GREEN);
+        }
         break;
     }
 }
@@ -395,10 +670,15 @@ void game_init(void)
     s_cmd_q = xQueueCreate(8, sizeof(puzzle_cmd_t));
     encoder_set_range(ENC_RATIO, NUM_RATIOS);
     encoder_set_range(ENC_PHASE, NUM_PHASES);
-    s_locked = PUZZLE_REQUIRE_ENABLE;
+    s_locked = g_settings.require_enable;
+    if (nvs_store_get_u32(NVS_NS, NVS_BEST, &s_best_ms)) {
+        ESP_LOGI(TAG, "best time %u ms", (unsigned)s_best_ms);
+    } else {
+        s_best_ms = 0;
+    }
 }
 
-/* One pass of the main loop; returns after a frame or a short wait. */
+/* One pass of the main loop; returns after a frame. */
 static void game_step(void)
 {
     puzzle_cmd_t c;
@@ -410,7 +690,8 @@ static void game_step(void)
     const bool changed = encoders_poll(&moved);
 
     if (s_state == ST_TITLE) {
-        if (moved && !s_locked) {
+        const bool pressed = input_pressed();
+        if ((moved || pressed) && !s_locked) {
             play_enter();
         } else {
             title_frame();
@@ -420,16 +701,27 @@ static void game_step(void)
 
     /* ST_PLAY */
     if (changed) {
+        leds_match(match_level());
         if (at_target()) {
             play_draw(C_GREEN);
             solved_sequence();
-        } else {
-            play_draw(C_GREEN);
-            publish("active");
+            return;
         }
-    } else {
-        wait_ms(20);
+        play_draw(C_GREEN);
+        publish("active");
+        return;
     }
+    if (input_pressed() && g_settings.hints) {
+        show_hint();
+        return;
+    }
+    if (s_hint_shown >= 0 && (int32_t)(now_ms() - s_hint_until) >= 0) {
+        s_hint_shown = -1;
+        play_draw(C_GREEN);   /* take the banner down */
+        return;
+    }
+    play_frame();
+    wait_ms(5);
 }
 
 void game_task(void *arg)

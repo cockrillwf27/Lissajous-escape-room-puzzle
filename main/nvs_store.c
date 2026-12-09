@@ -55,3 +55,23 @@ void nvs_store_wifi_erase(void)
     nvs_close(h);
     ESP_LOGW(TAG, "Wi-Fi credentials erased");
 }
+
+bool nvs_store_get_u32(const char *ns, const char *key, uint32_t *out)
+{
+    nvs_store_init();
+    nvs_handle_t h;
+    if (nvs_open(ns, NVS_READONLY, &h) != ESP_OK) return false;
+    bool ok = nvs_get_u32(h, key, out) == ESP_OK;
+    nvs_close(h);
+    return ok;
+}
+
+void nvs_store_set_u32(const char *ns, const char *key, uint32_t value)
+{
+    nvs_store_init();
+    nvs_handle_t h;
+    if (nvs_open(ns, NVS_READWRITE, &h) != ESP_OK) return;
+    nvs_set_u32(h, key, value);
+    nvs_commit(h);
+    nvs_close(h);
+}

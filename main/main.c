@@ -8,6 +8,10 @@
  *   net   (core 0) - Wi-Fi join / one-time setup portal, then starts MQTT
  *   MQTT commands reach the game through a queue (game_post_cmd).
  *
+ * Features: knob NeoPixels, scope-style trace wobble with afterglow, solve timer
+ * and best time, progressive hints (press either knob). Each can
+ * be switched on/off over MQTT; see settings.h.
+ *
  * Wi-Fi reset: hold either knob's push button while the board boots
  * (or the Feather's BOOT button right after reset) for 3 seconds.
  */
@@ -22,6 +26,7 @@
 #include "encoders.h"
 #include "game.h"
 #include "mqtt_app.h"
+#include "settings.h"
 #include "wifi_portal.h"
 
 static const char *TAG = "main";
@@ -72,6 +77,7 @@ void app_main(void)
     ESP_ERROR_CHECK(display_init());
     encoders_init();
     mqtt_app_init();
+    settings_init();       /* feature switches, before the game reads them */
     game_init();
 
     s_force_setup = wifi_reset_requested();

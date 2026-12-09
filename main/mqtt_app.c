@@ -5,11 +5,16 @@
  * Topics (TOPIC_ROOT = "ee419_lab"):
  *   publish   ee419_lab/register            {"deviceId":..,"puzzle":"lissajous"}   on connect
  *   publish   ee419_lab/<id>/status         {"deviceId":..,"puzzle":..,"state":..,"ratio":"3:5","phase":"pi/2"}
+ *                                           solved adds "timeMs", "hints", "best"
  *   subscribe ee419_lab/<id>/cmd            {"cmd":"reset"|"enable"|"disable"|"solve"}
+ *                                           {"cmd":"set","key":"wobble","value":false}
+ *                                           {"cmd":"get_settings"}, {"cmd":"reset_settings"}
+ *   publish   ee419_lab/<id>/settings       {"leds":true,"wobble":true,...}  on connect and on change
  *   last will ee419_lab/unregister          {"deviceId":..}
  */
 #include "mqtt_app.h"
 #include "app_config.h"
+#include "settings.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -27,9 +32,9 @@ void mqtt_app_start(mqtt_cmd_cb_t on_cmd)
     ESP_LOGW(TAG, "no AWS certificates in main/certs: MQTT disabled");
 }
 bool mqtt_app_is_connected(void) { return false; }
-void mqtt_app_publish_status(const char *state, int a, int b, const char *phase)
+void mqtt_app_publish_status(const char *state, int a, int b, const char *phase, const char *extra)
 {
-    (void)state; (void)a; (void)b; (void)phase;
+    (void)state; (void)a; (void)b; (void)phase; (void)extra;
 }
 
 #else
@@ -44,6 +49,7 @@ extern const uint8_t server_cert_pem_start[] asm("_binary_AmazonRootCA1_pem_star
 
 #define TOPIC_CMD      TOPIC_ROOT "/" DEVICE_ID "/cmd"
 #define TOPIC_STATUS   TOPIC_ROOT "/" DEVICE_ID "/status"
+#define TOPIC_SETTINGS TOPIC_ROOT "/" DEVICE_ID "/settings"
 #define TOPIC_REGISTER TOPIC_ROOT "/register"
 #define TOPIC_UNREG    TOPIC_ROOT "/unregister"
 
@@ -51,7 +57,7 @@ static esp_mqtt_client_handle_t s_client;
 static volatile bool s_connected;
 static mqtt_cmd_cb_t s_on_cmd;
 static SemaphoreHandle_t s_lock;
-static char s_status[200];          /* last status JSON, re-sent on reconnect */
+static char s_status[300];          /* last status JSON, re-sent on reconnect */
 
 /* Finds "key":"value" in a small JSON object. No nesting or escapes needed here. */
 static bool json_get_string(const char *js, int len, const char *key, char *out, size_t out_len)
@@ -75,15 +81,67 @@ static bool json_get_string(const char *js, int len, const char *key, char *out,
     return n > 0;
 }
 
+/* Finds "key": true|false|1|0|"on"|"off". */
+static bool json_get_bool(const char *js, int len, const char *key, bool *out)
+{
+    char pat[24];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *end = js + len;
+    const char *p = js;
+    size_t plen = strlen(pat);
+    for (; p + plen <= end; p++) {
+        if (memcmp(p, pat, plen) == 0) break;
+    }
+    if (p + plen > end) return false;
+    p += plen;
+    while (p < end && (*p == ' ' || *p == ':' || *p == '\t' || *p == '"')) p++;
+    if (end - p >= 4 && (memcmp(p, "true", 4) == 0)) { *out = true; return true; }
+    if (end - p >= 5 && (memcmp(p, "false", 5) == 0)) { *out = false; return true; }
+    if (end - p >= 2 && (memcmp(p, "on", 2) == 0)) { *out = true; return true; }
+    if (end - p >= 3 && (memcmp(p, "off", 3) == 0)) { *out = false; return true; }
+    if (p < end && (*p == '1' || *p == '0')) { *out = (*p == '1'); return true; }
+    return false;
+}
+
+static void publish_settings(void)
+{
+    char body[200];
+    settings_to_json(body, sizeof(body));
+    esp_mqtt_client_publish(s_client, TOPIC_SETTINGS, body, 0, 1, 0);
+}
+
 static void handle_cmd(const char *data, int len)
 {
-    char cmd[16] = {0};
+    char cmd[20] = {0};
     if (!json_get_string(data, len, "cmd", cmd, sizeof(cmd))) {
         /* also accept a bare word payload, e.g. reset */
         int n = len < (int)sizeof(cmd) - 1 ? len : (int)sizeof(cmd) - 1;
         memcpy(cmd, data, n);
         cmd[n] = '\0';
     }
+    if (strcmp(cmd, "set") == 0) {
+        char key[20];
+        bool value;
+        if (json_get_string(data, len, "key", key, sizeof(key)) && json_get_bool(data, len, "value", &value) &&
+            settings_set(key, value)) {
+            if (s_on_cmd) s_on_cmd(PUZZLE_CMD_SETTINGS);
+        } else {
+            ESP_LOGW(TAG, "bad set command: %.*s", len, data);
+        }
+        publish_settings();   /* always answer with the current switches */
+        return;
+    }
+    if (strcmp(cmd, "get_settings") == 0) {
+        publish_settings();
+        return;
+    }
+    if (strcmp(cmd, "reset_settings") == 0) {
+        settings_reset();
+        if (s_on_cmd) s_on_cmd(PUZZLE_CMD_SETTINGS);
+        publish_settings();
+        return;
+    }
+
     static const struct { const char *name; puzzle_cmd_t cmd; } map[] = {
         {"reset", PUZZLE_CMD_RESET}, {"enable", PUZZLE_CMD_ENABLE},
         {"disable", PUZZLE_CMD_DISABLE}, {"solve", PUZZLE_CMD_SOLVE},
@@ -123,6 +181,7 @@ static void mqtt_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         esp_mqtt_client_publish(s_client, TOPIC_REGISTER,
                                 "{\"deviceId\":\"" DEVICE_ID "\",\"puzzle\":\"" PUZZLE_NAME "\"}", 0, 1, 0);
         publish_cached_status();
+        publish_settings();
         break;
     case MQTT_EVENT_DATA:
         if (e->topic_len == (int)strlen(TOPIC_CMD) &&
@@ -143,13 +202,13 @@ bool mqtt_app_available(void) { return true; }
 
 bool mqtt_app_is_connected(void) { return s_connected; }
 
-void mqtt_app_publish_status(const char *state, int a, int b, const char *phase)
+void mqtt_app_publish_status(const char *state, int a, int b, const char *phase, const char *extra)
 {
     if (!s_lock) return;
     xSemaphoreTake(s_lock, portMAX_DELAY);
     snprintf(s_status, sizeof(s_status),
-             "{\"deviceId\":\"%s\",\"puzzle\":\"%s\",\"state\":\"%s\",\"ratio\":\"%d:%d\",\"phase\":\"%s\"}",
-             DEVICE_ID, PUZZLE_NAME, state, a, b, phase);
+             "{\"deviceId\":\"%s\",\"puzzle\":\"%s\",\"state\":\"%s\",\"ratio\":\"%d:%d\",\"phase\":\"%s\"%s%s}",
+             DEVICE_ID, PUZZLE_NAME, state, a, b, phase, extra ? "," : "", extra ? extra : "");
     xSemaphoreGive(s_lock);
     ESP_LOGI(TAG, "status %s", s_status);
     if (s_connected) {

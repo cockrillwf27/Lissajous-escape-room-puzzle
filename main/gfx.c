@@ -37,11 +37,28 @@ void gfx_init_palette(void)
     }
 }
 
+/* ---------- clipping ---------- */
+
+static int clip_x0 = 0, clip_y0 = 0, clip_x1 = GFX_W, clip_y1 = GFX_H;   /* x1/y1 exclusive */
+
+void gfx_set_clip(int x, int y, int w, int h)
+{
+    clip_x0 = x < 0 ? 0 : x;
+    clip_y0 = y < 0 ? 0 : y;
+    clip_x1 = x + w > GFX_W ? GFX_W : x + w;
+    clip_y1 = y + h > GFX_H ? GFX_H : y + h;
+}
+
+void gfx_clear_clip(void)
+{
+    clip_x0 = 0; clip_y0 = 0; clip_x1 = GFX_W; clip_y1 = GFX_H;
+}
+
 /* ---------- primitives ---------- */
 
 void gfx_pixel(int x, int y, uint8_t c)
 {
-    if ((unsigned)x >= GFX_W || (unsigned)y >= GFX_H) return;
+    if (x < clip_x0 || x >= clip_x1 || y < clip_y0 || y >= clip_y1) return;
     uint8_t *p = &fb[(y * GFX_W + x) >> 1];
     if (x & 1) *p = (uint8_t)((*p & 0xF0) | (c & 0x0F));
     else       *p = (uint8_t)((*p & 0x0F) | (c << 4));
@@ -49,7 +66,7 @@ void gfx_pixel(int x, int y, uint8_t c)
 
 void gfx_clear(uint8_t c)
 {
-    memset(fb, (c << 4) | c, sizeof(fb));
+    memset(fb, (c << 4) | c, sizeof(fb));   /* ignores the clip rectangle */
 }
 
 void gfx_fill_rect(int x, int y, int w, int h, uint8_t c)

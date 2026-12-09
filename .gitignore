@@ -11,3 +11,4 @@ main/certs/device.public.key
 # course handout and superseded lab files
 Assignment.pdf
 _old/
+_backup/

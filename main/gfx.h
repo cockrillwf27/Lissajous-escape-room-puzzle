@@ -37,6 +37,10 @@ enum {
 
 void gfx_init_palette(void);
 
+/* Drawing (except gfx_clear) only touches pixels inside the clip rectangle. */
+void gfx_set_clip(int x, int y, int w, int h);
+void gfx_clear_clip(void);
+
 void gfx_clear(uint8_t c);
 void gfx_pixel(int x, int y, uint8_t c);
 void gfx_fill_rect(int x, int y, int w, int h, uint8_t c);
